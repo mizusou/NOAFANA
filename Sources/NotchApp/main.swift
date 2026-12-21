@@ -41,6 +41,11 @@ if CommandLine.arguments.contains("--probe") {
     _ = NSApplication.shared
     MainActor.assumeIsolated { runProbe() }
     RunLoop.main.run()
+} else if CommandLine.arguments.contains("--settings") {
+    let app = NSApplication.shared
+    let delegate = SettingsHelperAppDelegate()
+    app.delegate = delegate
+    app.run()
 } else {
     let app = NSApplication.shared
     let delegate = NotchAppDelegate()

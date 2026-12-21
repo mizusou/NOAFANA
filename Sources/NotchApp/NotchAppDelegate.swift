@@ -1,9 +1,9 @@
 import AppKit
+import Foundation
 import NotchCore
-import SwiftUI
 
 @MainActor
-public final class NotchAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+public final class NotchAppDelegate: NSObject, NSApplicationDelegate {
     private var settings: SettingsStore!
     private var mediaService: MediaRemoteService!
     private var hudMonitor: SystemHUDMonitor!
@@ -12,9 +12,14 @@ public final class NotchAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
     private var panelController: NotchPanelController!
 
     private var statusItem: NSStatusItem?
-    private var settingsWindow: NSWindow?
     private var observationTask: Task<Void, Never>?
     private var axObserver: NSObjectProtocol?
+
+    private var settingsProcess: Process?
+    private var settingsStdinPipe: Pipe?
+    private var settingsStdoutPipe: Pipe?
+    private var settingsStdoutBuffer = Data()
+    private static let newlineByte = Data([0x0A])
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -49,6 +54,7 @@ public final class NotchAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
                 try? await Task.sleep(for: .milliseconds(450))
                 _ = SystemHUDMonitor.requestAccessibilityPermission()
                 self?.coordinator?.syncHUDInterception()
+                self?.pushStatusToSettingsHelper()
             }
         }
     }
@@ -59,12 +65,14 @@ public final class NotchAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
             DistributedNotificationCenter.default().removeObserver(axObserver)
             self.axObserver = nil
         }
+        terminateSettingsHelper()
         panelController?.stop()
         coordinator?.stop()
     }
 
     public func applicationDidBecomeActive(_ notification: Notification) {
         coordinator?.syncHUDInterception()
+        pushStatusToSettingsHelper()
     }
 
     private func observeAccessibilityChanges() {
@@ -76,6 +84,7 @@ public final class NotchAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
             Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .milliseconds(150))
                 self?.coordinator?.syncHUDInterception()
+                self?.pushStatusToSettingsHelper()
             }
         }
     }
@@ -147,52 +156,167 @@ public final class NotchAppDelegate: NSObject, NSApplicationDelegate, NSWindowDe
         NSApp.terminate(nil)
     }
 
+    // MARK: - Out-of-Process Settings Helper
+
     public func openSettings() {
-        if let existing = settingsWindow {
-            NSApp.activate(ignoringOtherApps: true)
-            existing.makeKeyAndOrderFront(nil)
+        if let proc = settingsProcess, proc.isRunning {
+            sendToSettingsHelper(MainToSettingsMessage(kind: .focus))
             return
         }
 
-        let view = SettingsView(
-            settings: settings,
-            coordinator: coordinator,
-            onDisplaySettingsChanged: { [weak self] in
-                self?.panelController.refreshLayout()
-            },
-            onQuit: {
-                NSApp.terminate(nil)
+        guard let execURL = Bundle.main.executableURL else { return }
+
+        let proc = Process()
+        proc.executableURL = execURL
+        proc.arguments = ["--settings"]
+
+        let inPipe = Pipe()
+        let outPipe = Pipe()
+        proc.standardInput = inPipe
+        proc.standardOutput = outPipe
+        proc.standardError = FileHandle.nullDevice
+        settingsStdoutBuffer.removeAll(keepingCapacity: false)
+
+        outPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let chunk = handle.availableData
+            guard !chunk.isEmpty else {
+                handle.readabilityHandler = nil
+                return
             }
-        )
+            Task { @MainActor [weak self] in
+                self?.consumeSettingsHelperChunk(chunk)
+            }
+        }
 
-        let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 660, height: 548),
-            styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView],
-            backing: .buffered,
-            defer: false
-        )
-        window.title = "NOAFANA Settings"
-        window.titlebarAppearsTransparent = true
-        window.titleVisibility = .hidden
-        window.isMovableByWindowBackground = true
-        window.autorecalculatesKeyViewLoop = false
-        window.isReleasedWhenClosed = false
-        window.setContentSize(NSSize(width: 660, height: 548))
-        window.center()
-        window.delegate = self
-        window.contentView = NSHostingView(rootView: view)
+        proc.terminationHandler = { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.settingsStdoutPipe?.fileHandleForReading.readabilityHandler = nil
+                self.settingsProcess = nil
+                self.settingsStdinPipe = nil
+                self.settingsStdoutPipe = nil
+            }
+        }
 
-        settingsWindow = window
-        NSApp.activate(ignoringOtherApps: true)
-        window.makeKeyAndOrderFront(nil)
-        window.makeFirstResponder(nil)
+        do {
+            try proc.run()
+            settingsProcess = proc
+            settingsStdinPipe = inPipe
+            settingsStdoutPipe = outPipe
+            pushStatusToSettingsHelper()
+        } catch {
+            proc.terminate()
+        }
     }
 
-    public func windowWillClose(_ notification: Notification) {
-        if let closing = notification.object as? NSWindow, closing === settingsWindow {
-            // Release SwiftUI settings view hierarchy from RAM when closed.
-            closing.contentView = nil
-            settingsWindow = nil
+    private func terminateSettingsHelper() {
+        guard let proc = settingsProcess else { return }
+        proc.terminationHandler = nil
+        settingsStdoutPipe?.fileHandleForReading.readabilityHandler = nil
+        settingsStdinPipe = nil
+        settingsStdoutPipe = nil
+        if proc.isRunning {
+            proc.terminate()
+        }
+        settingsProcess = nil
+        settingsStdoutBuffer.removeAll(keepingCapacity: false)
+    }
+
+    private func sendToSettingsHelper(_ message: MainToSettingsMessage) {
+        guard let handle = settingsStdinPipe?.fileHandleForWriting,
+              let line = SettingsIPC.encodeLine(message) else {
+            return
+        }
+        try? handle.write(contentsOf: line)
+    }
+
+    private func pushStatusToSettingsHelper() {
+        guard settingsProcess?.isRunning == true else { return }
+        sendToSettingsHelper(MainToSettingsMessage(kind: .status, status: coordinator.statusSnapshot()))
+    }
+
+    private func consumeSettingsHelperChunk(_ chunk: Data) {
+        settingsStdoutBuffer.append(chunk)
+        while let range = settingsStdoutBuffer.range(of: Self.newlineByte) {
+            let line = settingsStdoutBuffer.subdata(in: 0..<range.lowerBound)
+            settingsStdoutBuffer.removeSubrange(0..<range.upperBound)
+            guard !line.isEmpty,
+                  let message = SettingsIPC.decode(SettingsToMainMessage.self, from: line) else {
+                continue
+            }
+            handleSettingsHelperMessage(message)
+        }
+    }
+
+    private func handleSettingsHelperMessage(_ message: SettingsToMainMessage) {
+        switch message.kind {
+        case .sync:
+            guard let configData = message.configData else { return }
+            let oldExternal = settings.showOnExternalDisplays
+            let oldStyle = settings.externalDisplayStyle
+            let oldExpandedW = settings.expandedWidth
+            let oldExpandedH = settings.expandedHeight
+            let oldCompactW = settings.compactWingWidth
+            let oldCompactH = settings.compactHeightAdjust
+            let oldHUDStyle = settings.hudStyle
+
+            do {
+                try settings.importConfigData(configData)
+            } catch {
+                return
+            }
+
+            if !settings.enableShelf && coordinator.expandedTab == .shelf {
+                coordinator.expandedTab = .player
+            }
+
+            let displayChanged = oldExternal != settings.showOnExternalDisplays
+                || oldStyle != settings.externalDisplayStyle
+                || oldExpandedW != settings.expandedWidth
+                || oldExpandedH != settings.expandedHeight
+                || oldCompactW != settings.compactWingWidth
+                || oldCompactH != settings.compactHeightAdjust
+                || oldHUDStyle != settings.hudStyle
+
+            if displayChanged {
+                panelController.refreshLayout()
+            }
+            coordinator.fullscreenMonitor.evaluate()
+            coordinator.syncAudioSpectrum()
+            coordinator.syncHUDInterception()
+            coordinator.onStateChanged?()
+            pushStatusToSettingsHelper()
+
+        case .previewExpanded:
+            coordinator.previewExpandedFromSettings()
+
+        case .previewCompact:
+            coordinator.previewCompactFromSettings()
+
+        case .testVolumeHUD:
+            coordinator.handleHUDUpdate(
+                HUDState(
+                    kind: .volume,
+                    value: hudMonitor.currentVolume,
+                    isMuted: hudMonitor.isMuted
+                )
+            )
+
+        case .testBrightnessHUD:
+            coordinator.handleHUDUpdate(
+                HUDState(
+                    kind: .brightness,
+                    value: hudMonitor.currentBrightness,
+                    isMuted: false
+                )
+            )
+
+        case .requestStatus:
+            coordinator.syncHUDInterception()
+            pushStatusToSettingsHelper()
+
+        case .quit:
+            NSApp.terminate(nil)
         }
     }
 }

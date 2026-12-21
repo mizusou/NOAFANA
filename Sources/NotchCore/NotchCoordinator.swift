@@ -50,6 +50,8 @@ public final class NotchCoordinator {
     public var onOpenSettings: (() -> Void)?
     public var onQuit: (() -> Void)?
     public var onStateChanged: (() -> Void)?
+    public var isSettingsHelperProxy: Bool = false
+    public var onProxyAction: ((SettingsToMainMessage) -> Void)?
 
     private var hoverExpandTask: Task<Void, Never>?
     private var hoverCollapseTask: Task<Void, Never>?
@@ -110,6 +112,7 @@ public final class NotchCoordinator {
     }
 
     public func syncAudioSpectrum() {
+        guard !isSettingsHelperProxy else { return }
         let shouldRun = settings.reactiveVisualizer
             && settings.enableNowPlaying
             && settings.visualizerStyle != .off
@@ -119,6 +122,12 @@ public final class NotchCoordinator {
     }
 
     public func syncHUDInterception() {
+        if isSettingsHelperProxy {
+            isAccessibilityGranted = SystemHUDMonitor.isAccessibilityGranted
+            isInputMonitoringGranted = SystemHUDMonitor.isInputMonitoringGranted
+            onProxyAction?(SettingsToMainMessage(kind: .requestStatus))
+            return
+        }
         isAccessibilityGranted = SystemHUDMonitor.isAccessibilityGranted
         isInputMonitoringGranted = SystemHUDMonitor.isInputMonitoringGranted
         hudMonitor.setMediaKeyInterception(
@@ -128,6 +137,31 @@ public final class NotchCoordinator {
         )
         isSystemHUDIntercepted = hudMonitor.isMediaKeyTapActive
         hudTapMode = hudMonitor.mediaKeyTapMode
+    }
+
+    public func statusSnapshot() -> MainStatusSnapshot {
+        MainStatusSnapshot(
+            isSystemHUDIntercepted: isSystemHUDIntercepted,
+            hudTapMode: hudTapMode,
+            isAccessibilityGranted: isAccessibilityGranted,
+            isInputMonitoringGranted: isInputMonitoringGranted,
+            audioSpectrumIsRunning: audioSpectrum.isRunning,
+            audioSpectrumLastError: audioSpectrum.lastError,
+            currentVolume: hudMonitor.currentVolume,
+            isMuted: hudMonitor.isMuted,
+            currentBrightness: hudMonitor.currentBrightness
+        )
+    }
+
+    public func applyRemoteStatus(_ snapshot: MainStatusSnapshot) {
+        isSystemHUDIntercepted = snapshot.isSystemHUDIntercepted
+        hudTapMode = snapshot.hudTapMode
+        isAccessibilityGranted = snapshot.isAccessibilityGranted
+        isInputMonitoringGranted = snapshot.isInputMonitoringGranted
+        audioSpectrum.applyRemoteStatus(
+            isRunning: snapshot.audioSpectrumIsRunning,
+            lastError: snapshot.audioSpectrumLastError
+        )
     }
 
     public func stop() {
@@ -289,6 +323,11 @@ public final class NotchCoordinator {
     }
 
     public func handleHUDUpdate(_ hud: HUDState) {
+        if isSettingsHelperProxy {
+            let kind: SettingsToMainMessage.Kind = hud.kind == .brightness ? .testBrightnessHUD : .testVolumeHUD
+            onProxyAction?(SettingsToMainMessage(kind: kind))
+            return
+        }
         switch hud.kind {
         case .volume where !settings.enableVolumeHUD:
             return
@@ -445,6 +484,10 @@ public final class NotchCoordinator {
     }
 
     public func previewExpandedFromSettings() {
+        if isSettingsHelperProxy {
+            onProxyAction?(SettingsToMainMessage(kind: .previewExpanded))
+            return
+        }
         hoverExpandTask?.cancel()
         hoverCollapseTask?.cancel()
         isPeeking = false
@@ -457,6 +500,10 @@ public final class NotchCoordinator {
     }
 
     public func previewCompactFromSettings() {
+        if isSettingsHelperProxy {
+            onProxyAction?(SettingsToMainMessage(kind: .previewCompact))
+            return
+        }
         hoverExpandTask?.cancel()
         hoverCollapseTask?.cancel()
         if isExpanded {

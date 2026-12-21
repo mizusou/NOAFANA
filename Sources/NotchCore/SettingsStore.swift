@@ -151,7 +151,9 @@ public final class SettingsStore {
     public var launchAtLogin: Bool {
         didSet {
             defaults.set(launchAtLogin, forKey: Keys.launchAtLogin)
-            syncLoginItem()
+            if oldValue != launchAtLogin {
+                syncLoginItem()
+            }
         }
     }
     public var showMenuBarIcon: Bool {

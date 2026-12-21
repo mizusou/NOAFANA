@@ -158,6 +158,11 @@ public final class AudioSpectrumMonitor {
         }
     }
 
+    public func applyRemoteStatus(isRunning: Bool, lastError: String?) {
+        self.isRunning = isRunning
+        self.lastError = lastError
+    }
+
     public func startIfNeeded() {
         guard !isRunning else { return }
         lastError = nil

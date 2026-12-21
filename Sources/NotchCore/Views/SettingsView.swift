@@ -1,6 +1,5 @@
 import AppKit
 import SwiftUI
-import UniformTypeIdentifiers
 
 private enum SettingsSection: String, CaseIterable, Identifiable {
     case general = "General"
@@ -190,45 +189,86 @@ public struct SettingsView: View {
     }
 
     private func exportConfig() {
-        let panel = NSSavePanel()
-        panel.allowedContentTypes = [.json]
-        panel.nameFieldStringValue = "noafana-config.json"
-        panel.canCreateDirectories = true
-        panel.title = "Export NOAFANA Configuration"
-
-        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let data: Data
         do {
-            let data = try settings.exportConfigData()
-            try data.write(to: url, options: .atomic)
-            configStatusIsError = false
-            configStatusMessage = "Exported to \(url.lastPathComponent)."
+            data = try settings.exportConfigData()
         } catch {
             configStatusIsError = true
             configStatusMessage = "Export failed: \(error.localizedDescription)"
+            return
+        }
+
+        // Run the native macOS Save dialog in a short-lived osascript process so macOS doesn't keep
+        // a ~59 MB Open and Save Panel Service + QuickLookUIService XPC helper alive forever.
+        let script = """
+        set destFile to choose file name with prompt "Export NOAFANA Configuration" default name "noafana-config.json"
+        return POSIX path of destFile
+        """
+        Task { @MainActor in
+            guard let chosenPath = await Self.runFileDialogScript(script) else { return }
+            let finalPath = chosenPath.lowercased().hasSuffix(".json") ? chosenPath : chosenPath + ".json"
+            let url = URL(fileURLWithPath: finalPath)
+            do {
+                try data.write(to: url, options: .atomic)
+                configStatusIsError = false
+                configStatusMessage = "Exported to \(url.lastPathComponent)."
+            } catch {
+                configStatusIsError = true
+                configStatusMessage = "Export failed: \(error.localizedDescription)"
+            }
         }
     }
 
     private func importConfig() {
-        let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.json]
-        panel.allowsMultipleSelection = false
-        panel.canChooseDirectories = false
-        panel.title = "Import NOAFANA Configuration"
+        let script = """
+        set chosenFile to choose file with prompt "Import NOAFANA Configuration" of type {"public.json", "json"}
+        return POSIX path of chosenFile
+        """
+        Task { @MainActor in
+            guard let chosenPath = await Self.runFileDialogScript(script) else { return }
+            let url = URL(fileURLWithPath: chosenPath)
+            do {
+                let data = try Data(contentsOf: url)
+                try settings.importConfigData(data)
+                onDisplaySettingsChanged()
+                coordinator.fullscreenMonitor.evaluate()
+                coordinator.syncAudioSpectrum()
+                coordinator.syncHUDInterception()
+                coordinator.onStateChanged?()
+                configStatusIsError = false
+                configStatusMessage = "Imported \(url.lastPathComponent)."
+            } catch {
+                configStatusIsError = true
+                configStatusMessage = "Import failed: \(error.localizedDescription)"
+            }
+        }
+    }
 
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        do {
-            let data = try Data(contentsOf: url)
-            try settings.importConfigData(data)
-            onDisplaySettingsChanged()
-            coordinator.fullscreenMonitor.evaluate()
-            coordinator.syncAudioSpectrum()
-            coordinator.syncHUDInterception()
-            coordinator.onStateChanged?()
-            configStatusIsError = false
-            configStatusMessage = "Imported \(url.lastPathComponent)."
-        } catch {
-            configStatusIsError = true
-            configStatusMessage = "Import failed: \(error.localizedDescription)"
+    private nonisolated static func runFileDialogScript(_ script: String) async -> String? {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+                proc.arguments = ["-e", script]
+                let outPipe = Pipe()
+                proc.standardOutput = outPipe
+                proc.standardError = FileHandle.nullDevice
+                do {
+                    try proc.run()
+                    let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+                    proc.waitUntilExit()
+                    guard proc.terminationStatus == 0,
+                          let path = String(data: data, encoding: .utf8)?
+                              .trimmingCharacters(in: .whitespacesAndNewlines),
+                          !path.isEmpty else {
+                        continuation.resume(returning: nil)
+                        return
+                    }
+                    continuation.resume(returning: path)
+                } catch {
+                    continuation.resume(returning: nil)
+                }
+            }
         }
     }
 

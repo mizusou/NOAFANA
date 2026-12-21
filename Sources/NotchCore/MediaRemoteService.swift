@@ -71,6 +71,9 @@ public final class MediaRemoteService: MediaControlProviding {
         stdinPipe = nil
         stdoutPipe = nil
         stdoutBuffer.removeAll(keepingCapacity: false)
+        cachedArtworkHash = 0
+        cachedArtwork = nil
+        cachedAccent = .defaultAccent
     }
 
     public func togglePlayPause() {
@@ -224,7 +227,7 @@ public final class MediaRemoteService: MediaControlProviding {
             cachedAccent = .defaultAccent
         } else if let b64 = payload.artworkBase64,
                   let imgData = Data(base64Encoded: b64),
-                  let image = NSImage(data: imgData) {
+                  let image = ColorExtractor.downsampleImage(from: imgData, maxPixelSize: 160) ?? NSImage(data: imgData) {
             cachedArtworkHash = artHash
             cachedArtwork = image
             cachedAccent = ColorExtractor.extractVibrantAccent(from: image)
